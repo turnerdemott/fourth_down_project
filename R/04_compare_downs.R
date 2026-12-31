@@ -6,7 +6,11 @@
 
 suppressPackageStartupMessages(library(dplyr))
 source("R/load_pbp.R")
-x <- load_pbp_cached(2016:2025) |>
+x <- load_pbp_cached(2016:2025, cols = c(
+  "game_id", "season", "qtr", "down", "ydstogo", "yardline_100", "posteam", "play_type",
+  "yards_gained", "touchdown", "td_team", "interception", "fumble_lost",
+  "third_down_converted", "fourth_down_converted", "score_differential",
+  "game_seconds_remaining")) |>
   filter(down %in% 3:4, play_type %in% c("pass", "run"), qtr <= 4) |>
   mutate(fourth = as.integer(down == 4),
          converted = if_else(down == 4, fourth_down_converted, third_down_converted),

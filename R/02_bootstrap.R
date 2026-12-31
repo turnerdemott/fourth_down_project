@@ -1,11 +1,13 @@
 # Puts a range on every fourth-down recommendation by bootstrapping whole games.
 # Each refit re-estimates the conversion model, the field goal model, and where the
-# ball ends up after going for it or punting.
+# ball ends up after going for it or punting, and how long the clock runs after a
+# conversion.
 #
 # Three versions run on the same draws:
-#   main     spline for yards to go, realistic results (R/outcomes.R)
+#   main     spline for yards to go, realistic results (R/outcomes.R), clock (R/clock.R)
 #   _exact   same conversion model, but a conversion gains exactly the yards needed,
-#            a failure leaves the ball in place, and punts land at the average spot
+#            a failure leaves the ball in place, punts land at the average spot, and
+#            no time comes off the clock
 #   _linear  the original paper: straight line for yards to go, same assumptions as _exact
 #
 # Run from the project root, after 01_prepare_data.R: Rscript R/02_bootstrap.R
@@ -14,13 +16,14 @@
 
 suppressPackageStartupMessages({ library(dplyr); library(ranger); library(parallel)
                               library(splines) })
+source("R/clock.R")
 source("R/outcomes.R")
 
 # ---- Settings -----------------------------------------------------------------
 n_boot    <- 1000   # number of refits
 confident <- 0.95   # share of refits that must agree to call a play confident
 seed      <- 2026
-n_cores   <- max(1, min(4, detectCores() - 2, na.rm = TRUE))
+n_cores   <- max(1, min(6, detectCores() - 2, na.rm = TRUE))
 
 d <- readRDS("data/prepared.rds")
 plays <- d$fourth_wp
@@ -73,10 +76,17 @@ stopifnot(nrow(X_all) == nrow(plays), nrow(X_lin) == nrow(plays))
 weights <- cbind(1, draws)
 spots <- split(seq_len(nrow(plays)), paste(plays$ydstogo, plays$yardline_100))
 main_conv <- pick_conversions(d$conv_results, "main")
+situations <- sort(unique(plays$situation))
+times_for <- function(w) sapply(situations, time_shares, d$clock_plays, d$all_games, w,
+                                simplify = FALSE)
+times <- times_for(weights)
+stopifnot(!sapply(times, anyNA))
 
 # punt: win probability after punting, one value per play or a matrix shaped like p_fg
-best_kick <- function(i, p_fg, punt) {
-  fg   <- p_fg * plays$wp_fg_make[i] + (1 - p_fg) * plays$wp_fg_miss[i]
+best_kick <- function(i, p_fg, punt, clock = TRUE) {
+  make <- if (clock) plays$wp_fg_make_clock else plays$wp_fg_make
+  miss <- if (clock) plays$wp_fg_miss_clock else plays$wp_fg_miss
+  fg   <- p_fg * make[i] + (1 - p_fg) * miss[i]
   full <- fg; full[] <- punt; punt <- full
   pmax(fg, punt, na.rm = TRUE)
 }
@@ -87,10 +97,10 @@ score_spot <- function(i) {
   p_fg  <- prob(X_fg, i, coef(fg_fit), fg_boot)
   punt  <- realistic_punt(i, d, weights)
   kick  <- best_kick(i, p_fg, punt)
-  kick_avg_spot <- best_kick(i, p_fg, plays$wp_punt[i])
+  kick_avg_spot <- best_kick(i, p_fg, plays$wp_punt[i], clock = FALSE)
   p     <- prob(X_all, i, coef(conv_fit), conv_boot)
   p_lin <- prob(X_lin, i, coef(lin_fit), lin_boot)
-  wp    <- realistic_wp(i, d, main_conv, weights)
+  wp    <- realistic_wp(i, d, main_conv, weights, times)
   gaps  <- list(main   = go_value(p, wp$convert, wp$fail) - kick,   # all realistic
                 exact  = go_value(p, plays$wp_convert[i], plays$wp_fail[i]) - kick_avg_spot,
                 linear = go_value(p_lin, plays$wp_convert[i], plays$wp_fail[i]) - kick_avg_spot)
@@ -147,23 +157,28 @@ plays <- plays |> mutate(
   models_agree = (gap_rf > 0) == (gap > 0) & (gap_third > 0) == (gap > 0))
 
 # ---- How much does each choice about realistic results matter? ------------------------
-one <- matrix(1, n_games, 1)
-realistic_point <- function(use) {
+one <- matrix(1, n_games, 1); times_one <- times_for(one)
+realistic_point <- function(use, times) {
   conv <- pick_conversions(d$conv_results, use)
-  r <- mclapply(spots, \(i) { w <- realistic_wp(i, d, conv, one)
-                              cbind(i, w$convert, w$fail) }, mc.cores = n_cores)
+  r <- mclapply(spots, \(i) { w <- realistic_wp(i, d, conv, one, times)
+                              cbind(i, w$convert, w$fail,
+                                    realistic_punt(i, d, one, clock = !is.null(times))) },
+                mc.cores = n_cores)
   r <- do.call(rbind, r); r <- r[order(r[, 1]), ]
-  list(convert = r[, 2], fail = r[, 3])
+  list(convert = r[, 2], fail = r[, 3], punt = r[, 4])
 }
-by_source <- lapply(c(fourth = "fourth", third = "third"), realistic_point)
 p <- plays$p_convert
+gap_point <- function(use, times = times_one) {
+  r <- realistic_point(use, times)
+  go_value(p, r$convert, r$fail) - best_kick(all_i, plays$p_fg, r$punt, !is.null(times))
+}
+plays$gap_no_clock <- gap_point("main", NULL)
 sensitivity <- list(
-  "Main"                               = plays$gap,
-  "Conversions from 4th downs only"    = go_value(p, by_source$fourth$convert, plays$wp_fail_real) - kick,
-  "Conversions from 3rd downs only"    = go_value(p, by_source$third$convert, plays$wp_fail_real) - kick,
-  "Punts at one average spot"          = go_value(p, plays$wp_convert_real, plays$wp_fail_real) -
-                                           best_kick(all_i, plays$p_fg, plays$wp_punt),
-  "Exact yards"                        = plays$gap_exact)
+  "Main"                            = plays$gap,
+  "No time off the clock"           = plays$gap_no_clock,
+  "Conversions from 4th downs only" = gap_point("fourth"),
+  "Conversions from 3rd downs only" = gap_point("third"),
+  "Exact yards, no clock"           = plays$gap_exact)
 
 # ---- Save ------------------------------------------------------------------------
 dir.create("output", showWarnings = FALSE)
@@ -203,3 +218,13 @@ show("Expected wins lost by kicking when the model said go", plays |>
   filter(actual == "kick", gap > 0) |> group_by(label) |> summarise(
     plays = n(), wins_lost = round(sum(gap), 1),
     wins_lost_models_agree = round(sum(gap[models_agree]), 1)))
+
+timing <- function(x) sapply(situations, \(s) mean(x$elapsed[x$situation == s]))
+count_down <- function(k) sapply(situations, \(s) sum(d$clock_plays$situation == s & d$clock_plays$down == k))
+show("Seconds after a conversion, by situation", data.frame(
+  situation = situations, fourths = count_down(4), thirds_added = count_down(3),
+  avg_secs = round(timing(d$clock_plays), 1)))
+show("Effect of the clock, by situation", plays |> group_by(situation) |> summarise(
+  plays = n(), says_go_no_clock = pct(gap_no_clock > 0), says_go = pct(gap > 0),
+  teams_went = pct(actual == "go"), toss_up = pct(label == "toss-up"),
+  avg_change_in_gap = round(100 * mean(gap - gap_no_clock), 2)))

@@ -51,14 +51,33 @@ failure_shares <- function(ytg, yl, fail, games, w) {
   state_shares(ifelse(s$def_td, 100, spot), match(s$game_id, games), w)
 }
 
+# Win probability at every yard line for plays i. Stops if the grid does not cover them.
+grid_rows <- function(grid, i) {
+  stopifnot(grid$at[i] > 0)
+  grid$wp[grid$at[i], , drop = FALSE]
+}
+
 # Average win probability after converting and after failing, for plays i that share
 # the same yards to go and yard line. Returns plays x refits matrices.
-realistic_wp <- function(i, d, conv, w) {
+# times: time_shares() for each clock situation, or NULL to take no time off the clock.
+realistic_wp <- function(i, d, conv, w, times) {
   ytg <- d$fourth_wp$ydstogo[i[1]]; yl <- d$fourth_wp$yardline_100[i[1]]
-  list(convert = cbind(d$wp_keep[i, , drop = FALSE], d$wp_td[i]) %*%
-         conversion_shares(ytg, yl, conv, d$all_games, w),
-       fail = cbind(d$wp_opp[i, , drop = FALSE], d$wp_def_td[i]) %*%
-         failure_shares(ytg, yl, d$fail_results, d$all_games, w))
+  spots <- conversion_shares(ytg, yl, conv, d$all_games, w)
+  fails <- failure_shares(ytg, yl, d$fail_results, d$all_games, w)
+  if (is.null(times)) return(list(
+    convert = cbind(grid_rows(d$grids$keep_no_clock, i), d$no_clock$td[i]) %*% spots,
+    fail = cbind(grid_rows(d$grids$opp_no_clock, i), d$no_clock$def_td[i]) %*% fails))
+
+  convert <- d$wp_td[i] %*% spots[100, , drop = FALSE]
+  if (ytg < yl) for (s in unique(d$fourth_wp$situation[i])) {
+    here <- which(d$fourth_wp$situation[i] == s)
+    for (k in which(rowSums(times[[s]]) > 0)) {
+      wp <- grid_rows(d$grids$convert[[k]], i[here]) %*% spots[1:99, , drop = FALSE]
+      convert[here, ] <- convert[here, ] + sweep(wp, 2, times[[s]][k, ], "*")
+    }
+  }
+  list(convert = convert,
+       fail = cbind(grid_rows(d$grids$fail, i), d$wp_def_td[i]) %*% fails)
 }
 
 # Punts: 1-99 opponent has the ball, 100-198 kicking team keeps it (yard line + 99),
@@ -74,10 +93,12 @@ punt_shares <- function(yl, punts, games, w) {
 
 # Average win probability after punting, for plays i that share a yard line.
 # Returns a plays x refits matrix, all NA where punting is not allowed.
-realistic_punt <- function(i, d, w) {
+realistic_punt <- function(i, d, w, clock = TRUE) {
   yl <- d$fourth_wp$yardline_100[i[1]]
   if (yl < min_punt_yl) return(matrix(NA_real_, length(i), ncol(w)))
-  cbind(d$wp_opp[i, , drop = FALSE], d$wp_keep[i, , drop = FALSE],
-        d$wp_td[i], d$wp_def_td[i], d$wp_safety[i]) %*%
-    punt_shares(yl, d$punt_results, d$all_games, w)
+  wp <- if (clock) cbind(grid_rows(d$grids$punt, i), grid_rows(d$grids$punt_keep, i),
+                         d$wp_td[i], d$wp_def_td[i], d$wp_safety[i])
+        else cbind(grid_rows(d$grids$opp_no_clock, i), grid_rows(d$grids$keep_no_clock, i),
+                   d$no_clock$td[i], d$no_clock$def_td[i], d$no_clock$safety[i])
+  wp %*% punt_shares(yl, d$punt_results, d$all_games, w)
 }

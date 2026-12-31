@@ -1,7 +1,8 @@
 # Loads regular-season play-by-play, keeping a copy of each season in data/raw/.
 # Missing seasons download at the same time. Stops if any season is incomplete,
 # because nflreadr only warns when a download fails. Delete data/raw/ to refresh.
-load_pbp_cached <- function(seasons) {
+# cols: columns to keep, which makes loading much faster.
+load_pbp_cached <- function(seasons, cols = NULL) {
   dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
   file <- function(s) sprintf("data/raw/play_by_play_%d.rds", s)
   need <- seasons[!file.exists(file(seasons))]
@@ -19,8 +20,14 @@ load_pbp_cached <- function(seasons) {
   missing <- seasons[!file.exists(file(seasons))]
   if (length(missing) > 0) stop("Could not download: ", paste(missing, collapse = ", "),
                                 ". Run the script again to retry.")
-  pbp <- dplyr::bind_rows(lapply(file(seasons), readRDS))
-  pbp <- dplyr::filter(pbp, season_type == "REG")
+  read_one <- function(s) {
+    x <- readRDS(file(s))
+    x <- x[x$season_type == "REG", ]
+    if (is.null(cols)) x else x[, cols]
+  }
+  pbp <- parallel::mclapply(seasons, read_one, mc.cores = 4)
+  stopifnot(!sapply(pbp, inherits, "try-error"))
+  pbp <- dplyr::bind_rows(pbp)
   stopifnot(setequal(unique(pbp$season), seasons))
   pbp
 }
