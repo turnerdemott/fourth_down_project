@@ -88,10 +88,11 @@ punt_model <- lm(opp_yl ~ poly(yardline_100, 3), data = punts)
 # ---- Where the ball ends up after going for it ------------------------------------
 # Real plays that show how far conversions go and where failures leave the opponent.
 # next_* is the next scrimmage play in the same half.
-go_results <- pbp |>
+with_next <- pbp |>
   filter(season >= 2016, !is.na(posteam), !is.na(yardline_100), !is.na(down)) |>
   group_by(game_id, game_half) |>
-  mutate(next_team = lead(posteam), next_yl = lead(yardline_100)) |> ungroup() |>
+  mutate(next_team = lead(posteam), next_yl = lead(yardline_100)) |> ungroup()
+go_results <- with_next |>
   filter(down %in% 3:4, qtr <= 4, play_type %in% c("pass", "run"),
          !(passer_player_id %in% kick_ids | rusher_player_id %in% kick_ids))
 # Conversions: yards gained past the sticks. Goal-to-go is left out because converting
@@ -113,6 +114,23 @@ fail_results <- go_results |> filter(down == 4, fourth_down_converted == 0) |>
          shift = if_else(def_td, 0, shift)) |>
   filter(!is.na(shift)) |>
   select(game_id, ydstogo, yardline_100, turnover, def_td, shift)
+
+# ---- Where the ball ends up after a punt -----------------------------------------
+# Every result counts, good and bad: muffs the kicking team recovers, blocks, return
+# touchdowns, and safeties. spot is yards from the end zone for whoever has the ball.
+# If the half ended on the punt, the spot comes from the kick and return distance.
+punt_results <- with_next |>
+  filter(down == 4, qtr <= 4, play_type == "punt") |>
+  mutate(kick_spot = if_else(touchback == 1, 80,
+                             100 - yardline_100 + kick_distance - coalesce(return_yards, 0)),
+         result = case_when(touchdown == 1 & td_team == posteam ~ "td",
+                            touchdown == 1 ~ "def_td",
+                            safety == 1 ~ "safety",
+                            next_team == posteam ~ "keep",
+                            .default = "opp"),
+         spot = pmin(pmax(coalesce(next_yl, kick_spot), 1), 99)) |>
+  filter(!is.na(spot)) |>
+  select(game_id, yardline_100, result, spot)
 
 # ---- Win probability after each outcome ------------------------------------------
 # None of these depend on the conversion or field goal models, so they are computed
@@ -159,6 +177,8 @@ wp_keep <- wp_at(TRUE)    # offense has 1st down, this far from the end zone
 wp_opp  <- wp_at(FALSE)   # opponent has 1st down, this far from the end zone
 wp_td     <- next_wp(fourth_wp, FALSE, 75, points = 7)
 wp_def_td <- next_wp(fourth_wp, TRUE, 75, points = -7)
+# Safety: the opponent gets 2 points and the ball after a free kick, near its own 35
+wp_safety <- next_wp(fourth_wp, FALSE, 65, points = -2)
 
 fourth_wp <- fourth_wp |> mutate(
   wp_punt = if_else(yardline_100 >= 30, wp_punt_raw, NA_real_),
@@ -172,7 +192,8 @@ fourth_wp <- fourth_wp |> mutate(
 dir.create("data", showWarnings = FALSE)
 saveRDS(list(fourth_wp = fourth_wp, go_plays = go_plays, third_plays = third_plays,
              fg_attempts = fg_attempts, conv_results = conv_results,
-             fail_results = fail_results, wp_keep = wp_keep, wp_opp = wp_opp,
+             fail_results = fail_results, punt_results = punt_results,
+             wp_safety = wp_safety, wp_keep = wp_keep, wp_opp = wp_opp,
              wp_td = wp_td, wp_def_td = wp_def_td, all_games = unique(fourth$game_id)),
         "data/prepared.rds", compress = FALSE)
 

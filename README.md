@@ -21,14 +21,16 @@ Rscript R/04_compare_downs.R  # optional: compares third- and fourth-down result
 
 The conversion model lets yards to go follow a flexible curve (a natural spline with knots at 2 and 5 yards). The original model assumed every extra yard cuts the conversion odds by the same percentage, which overpredicted 4th-and-3 (56% vs. 51% actual). The original version is bootstrapped alongside it, in the columns ending in `_linear`.
 
-The original also assumed that a conversion gains exactly the yards needed and that a failure leaves the ball in place. The main version now averages win probability over the results of about 200 real plays with similar yards to go and field position:
+The original also assumed that a conversion gains exactly the yards needed, that a failure leaves the ball in place, and that every punt lands at the average spot. The main version now averages win probability over real results from similar plays:
 
+- **Going for it:** about 200 plays with similar yards to go and field position.
 - **Conversions:** fourth downs only through 7 yards to go. From 8 yards on, fourth-down conversions are too scarce to match on field position, so third downs are added. Otherwise third downs are only a check for selection bias. After matching on yards to go and field position, fourth-down conversions gain about 0.6 yards less than third downs at 1 yard and 1 to 2 yards more from 2 to 7 yards. That could be selection or a real difference in how defenses play fourth down.
 - **Failures:** fourth downs only, including turnovers and returns. Third-down failures are not comparable, because teams that can still kick settle for short gains and throw fewer interceptions.
+- **Punts:** about 500 punts from the closest field positions. Every result counts, including muffs the kicking team recovers, blocks, touchdowns for either side, and safeties. All teams get a league-average punter and returner for now.
 
-Columns ending in `_exact` keep the exact-yards assumption with the spline.
+Columns ending in `_exact` keep the original assumptions with the spline.
 
-Whole games are drawn with replacement, and the conversion model, the field goal model, and the results of going for it are re-estimated on each draw. Each play is labeled by how often the refits agree:
+Whole games are drawn with replacement, and the conversion model, the field goal model, and the results of going for it and punting are re-estimated on each draw. Each play is labeled by how often the refits agree:
 
 - **Confident go:** at least 95% of refits say go
 - **Confident kick:** at least 95% say kick
@@ -36,12 +38,12 @@ Whole games are drawn with replacement, and the conversion model, the field goal
 
 `matters` is a separate column that marks gaps over 1 percentage point of win probability.
 
-The ranges cover sampling error in those pieces only. They do not cover error in the punt or win probability models, selection in which fourth downs teams attempt, or the other choices in the conversion model, such as which predictors it uses. `models_agree` shows whether a random forest and a third-down model give the same recommendation.
+The ranges cover sampling error in those pieces only. They do not cover error in the win probability model, differences between punters and returners, selection in which fourth downs teams attempt, or the other choices in the conversion model, such as which predictors it uses. `models_agree` shows whether a random forest and a third-down model give the same recommendation.
 
 | Version | Model says go | Toss-ups | Expected wins lost by kicking (95% range) |
 |---|---|---|---|
-| Spline, realistic yards (main) | 48.5% | 13.4% | 190 (161 to 228) |
+| Spline, realistic results (main) | 47.5% | 13.8% | 178 (151 to 215) |
 | Spline, exact yards | 38.8% | 10.6% | 121 (103 to 145) |
 | Original (linear, exact yards) | 41.5% | 8.9% | 145 (126 to 168) |
 
-As a check for selection bias, learning conversion yardage from third downs only gives 173 wins. Punts still use one average landing spot, which undervalues them by about 0.1 points of win probability. A rough correction lowers the main version to about 180 wins and a 44.4% go rate.
+As a check for selection bias, learning conversion yardage from third downs only gives 162 wins.

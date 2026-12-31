@@ -1,10 +1,13 @@
-# Averages win probability over realistic results of going for it, instead of assuming
-# a conversion gains exactly the yards needed and a failure leaves the ball in place.
+# Averages win probability over realistic results of going for it and of punting,
+# instead of assuming a conversion gains exactly the yards needed, a failure leaves the
+# ball in place, and every punt lands at the average spot.
 #
 # For each fourth down, find about 200 real plays with similar yards to go and the
 # closest field position, apply their results to this spot, and average.
 
-n_similar <- 200
+n_similar <- 200         # going for it
+n_similar_punt <- 500    # punts are plentiful, so these stay within a few yards
+min_punt_yl <- 30        # no punts from closer than this
 conv_group <- function(ytg) cut(ytg, c(0, 1, 2, 3, 5, 7, 10, Inf), labels = FALSE)
 fail_group <- function(ytg) cut(ytg, c(0, 1, 3, 7, Inf), labels = FALSE)   # fewer plays
 
@@ -18,17 +21,18 @@ pick_conversions <- function(conv, use = c("main", "fourth", "third")) {
               third  = conv[conv$down == 3, ])
 }
 
-nearest <- function(pool, yl) {
+nearest <- function(pool, yl, n = n_similar) {
   dist <- abs(pool$yardline_100 - yl)
-  pool[dist <= sort(dist)[min(n_similar, length(dist))], ]   # keeps ties
+  pool[dist <= sort(dist)[min(n, length(dist))], ]   # keeps ties
 }
 
-# Share of outcomes ending in each of 100 states. States 1-99 are yards from the end
-# zone for whichever team has the ball; 100 is a touchdown (for the defense, on a failure).
+# Share of outcomes ending in each state. For going for it there are 100: states 1-99 are
+# yards from the end zone for whichever team has the ball, and 100 is a touchdown (for the
+# defense, on a failure). Punts have more; see punt_shares.
 # w: weight of each game in each refit (games x refits).
-state_shares <- function(state, game, w) {
+state_shares <- function(state, game, w, n_states = 100) {
   w <- w[game, , drop = FALSE]
-  out <- matrix(0, 100, ncol(w))
+  out <- matrix(0, n_states, ncol(w))
   sums <- rowsum(w, state)
   out[as.integer(rownames(sums)), ] <- sums
   sweep(out, 2, colSums(w), "/")
@@ -55,4 +59,25 @@ realistic_wp <- function(i, d, conv, w) {
          conversion_shares(ytg, yl, conv, d$all_games, w),
        fail = cbind(d$wp_opp[i, , drop = FALSE], d$wp_def_td[i]) %*%
          failure_shares(ytg, yl, d$fail_results, d$all_games, w))
+}
+
+# Punts: 1-99 opponent has the ball, 100-198 kicking team keeps it (yard line + 99),
+# then kicking-team touchdown, touchdown against, and safety.
+# Matched on field position only, so every team gets a league-average punter and returner.
+punt_shares <- function(yl, punts, games, w) {
+  s <- nearest(punts, yl, n_similar_punt)
+  state <- ifelse(s$result == "opp", s$spot,
+           ifelse(s$result == "keep", s$spot + 99,
+                  match(s$result, c("td", "def_td", "safety")) + 198))
+  state_shares(state, match(s$game_id, games), w, n_states = 201)
+}
+
+# Average win probability after punting, for plays i that share a yard line.
+# Returns a plays x refits matrix, all NA where punting is not allowed.
+realistic_punt <- function(i, d, w) {
+  yl <- d$fourth_wp$yardline_100[i[1]]
+  if (yl < min_punt_yl) return(matrix(NA_real_, length(i), ncol(w)))
+  cbind(d$wp_opp[i, , drop = FALSE], d$wp_keep[i, , drop = FALSE],
+        d$wp_td[i], d$wp_def_td[i], d$wp_safety[i]) %*%
+    punt_shares(yl, d$punt_results, d$all_games, w)
 }

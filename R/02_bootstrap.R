@@ -1,12 +1,12 @@
 # Puts a range on every fourth-down recommendation by bootstrapping whole games.
 # Each refit re-estimates the conversion model, the field goal model, and where the
-# ball ends up after going for it.
+# ball ends up after going for it or punting.
 #
 # Three versions run on the same draws:
 #   main     spline for yards to go, realistic results (R/outcomes.R)
-#   _exact   same conversion model, but a conversion gains exactly the yards needed
-#            and a failure leaves the ball in place
-#   _linear  the original paper: straight line for yards to go, exact yards
+#   _exact   same conversion model, but a conversion gains exactly the yards needed,
+#            a failure leaves the ball in place, and punts land at the average spot
+#   _linear  the original paper: straight line for yards to go, same assumptions as _exact
 #
 # Run from the project root, after 01_prepare_data.R: Rscript R/02_bootstrap.R
 # Output: output/recommendations.csv  one row per fourth down
@@ -46,7 +46,8 @@ draws <- replicate(n_boot, tabulate(sample.int(n_games, replace = TRUE), n_games
 conv_game <- match(d$go_plays$game_id, d$all_games)
 fg_game   <- match(d$fg_attempts$game_id, d$all_games)
 stopifnot(!anyNA(conv_game), !anyNA(fg_game),
-          d$conv_results$game_id %in% d$all_games, d$fail_results$game_id %in% d$all_games)
+          d$conv_results$game_id %in% d$all_games, d$fail_results$game_id %in% d$all_games,
+          d$punt_results$game_id %in% d$all_games)
 
 refit_all <- function(fit, game) {
   X <- model.matrix(fit); y <- fit$y
@@ -73,27 +74,32 @@ weights <- cbind(1, draws)
 spots <- split(seq_len(nrow(plays)), paste(plays$ydstogo, plays$yardline_100))
 main_conv <- pick_conversions(d$conv_results, "main")
 
-best_kick <- function(i, p_fg) {
+# punt: win probability after punting, one value per play or a matrix shaped like p_fg
+best_kick <- function(i, p_fg, punt) {
   fg   <- p_fg * plays$wp_fg_make[i] + (1 - p_fg) * plays$wp_fg_miss[i]
-  punt <- fg; punt[] <- plays$wp_punt[i]     # same shape as fg
+  full <- fg; full[] <- punt; punt <- full
   pmax(fg, punt, na.rm = TRUE)
 }
 go_value <- function(p, convert, fail) p * convert + (1 - p) * fail
 prob <- function(X, i, est, boot) plogis(X[i, , drop = FALSE] %*% t(rbind(est, boot)))
 
 score_spot <- function(i) {
-  kick  <- best_kick(i, prob(X_fg, i, coef(fg_fit), fg_boot))
+  p_fg  <- prob(X_fg, i, coef(fg_fit), fg_boot)
+  punt  <- realistic_punt(i, d, weights)
+  kick  <- best_kick(i, p_fg, punt)
+  kick_avg_spot <- best_kick(i, p_fg, plays$wp_punt[i])
   p     <- prob(X_all, i, coef(conv_fit), conv_boot)
   p_lin <- prob(X_lin, i, coef(lin_fit), lin_boot)
   wp    <- realistic_wp(i, d, main_conv, weights)
-  gaps  <- list(main   = go_value(p, wp$convert, wp$fail) - kick,
-                exact  = go_value(p, plays$wp_convert[i], plays$wp_fail[i]) - kick,
-                linear = go_value(p_lin, plays$wp_convert[i], plays$wp_fail[i]) - kick)
+  gaps  <- list(main   = go_value(p, wp$convert, wp$fail) - kick,   # all realistic
+                exact  = go_value(p, plays$wp_convert[i], plays$wp_fail[i]) - kick_avg_spot,
+                linear = go_value(p_lin, plays$wp_convert[i], plays$wp_fail[i]) - kick_avg_spot)
   q <- function(m) t(apply(m[, -1, drop = FALSE], 1, quantile, c(.025, .975), names = FALSE))
   kicked <- plays$actual[i] == "kick"
   list(
     rows = data.frame(row = i, p_convert = p[, 1], p_low = q(p)[, 1], p_high = q(p)[, 2],
                       wp_convert_real = wp$convert[, 1], wp_fail_real = wp$fail[, 1],
+                      wp_punt_real = punt[, 1],
                       gap = gaps$main[, 1], gap_low = q(gaps$main)[, 1],
                       gap_high = q(gaps$main)[, 2],
                       go_share = rowMeans(gaps$main[, -1, drop = FALSE] > 0),
@@ -108,7 +114,8 @@ score_spot <- function(i) {
 res <- mclapply(spots, score_spot, mc.cores = n_cores)
 stopifnot(!sapply(res, inherits, "try-error"))
 rows <- bind_rows(lapply(res, `[[`, "rows")) |> arrange(row)
-stopifnot(rows$row == seq_len(nrow(plays)), !anyNA(rows))
+stopifnot(rows$row == seq_len(nrow(plays)), !anyNA(select(rows, -wp_punt_real)),
+          is.na(rows$wp_punt_real) == (plays$yardline_100 < min_punt_yl))
 lost_kick <- Reduce(`+`, lapply(res, `[[`, "lost_kick"))
 lost_go   <- Reduce(`+`, lapply(res, `[[`, "lost_go"))
 
@@ -131,7 +138,7 @@ rf <- ranger(factor(converted) ~ ydstogo + yardline_100 + off_str + def_str + tr
              data = d$go_plays, probability = TRUE, num.trees = 500, min.node.size = 100,
              seed = seed, num.threads = n_cores)
 third_fit <- glm(conv_formula, data = d$third_plays, family = binomial)
-all_i <- seq_len(nrow(plays)); kick <- best_kick(all_i, plays$p_fg)
+all_i <- seq_len(nrow(plays)); kick <- best_kick(all_i, plays$p_fg, plays$wp_punt_real)
 gap_with <- function(p) go_value(unname(p), plays$wp_convert_real, plays$wp_fail_real) - kick
 plays$gap_rf    <- gap_with(predict(rf, plays)$predictions[, "1"])
 plays$gap_third <- gap_with(predict(third_fit, plays, type = "response"))
@@ -139,7 +146,7 @@ plays <- plays |> mutate(
   # Same call from the spline, random forest, and third-down models
   models_agree = (gap_rf > 0) == (gap > 0) & (gap_third > 0) == (gap > 0))
 
-# ---- Does it matter which plays the results come from? -------------------------------
+# ---- How much does each choice about realistic results matter? ------------------------
 one <- matrix(1, n_games, 1)
 realistic_point <- function(use) {
   conv <- pick_conversions(d$conv_results, use)
@@ -154,8 +161,8 @@ sensitivity <- list(
   "Main"                               = plays$gap,
   "Conversions from 4th downs only"    = go_value(p, by_source$fourth$convert, plays$wp_fail_real) - kick,
   "Conversions from 3rd downs only"    = go_value(p, by_source$third$convert, plays$wp_fail_real) - kick,
-  "Only conversions realistic"         = go_value(p, plays$wp_convert_real, plays$wp_fail) - kick,
-  "Only failures realistic"            = go_value(p, plays$wp_convert, plays$wp_fail_real) - kick,
+  "Punts at one average spot"          = go_value(p, plays$wp_convert_real, plays$wp_fail_real) -
+                                           best_kick(all_i, plays$p_fg, plays$wp_punt),
   "Exact yards"                        = plays$gap_exact)
 
 # ---- Save ------------------------------------------------------------------------
