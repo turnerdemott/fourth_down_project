@@ -3,10 +3,12 @@
 # Run from the project root: Rscript R/01_prepare_data.R
 # Output: data/prepared.rds
 
-suppressPackageStartupMessages({ library(nflreadr); library(dplyr) })
+suppressPackageStartupMessages({ library(nflreadr); library(dplyr)
+                              library(parallel) })
+source("R/load_pbp.R")
 
 # ---- Load -------------------------------------------------------------------
-pbp <- load_pbp(2015:2025) |> filter(season_type == "REG")
+pbp <- load_pbp_cached(2015:2025)
 fix_team <- function(x) {
   case_when(x == "OAK" ~ "LV", x == "SD" ~ "LAC", x == "STL" ~ "LA", .default = x)
 }
@@ -83,6 +85,35 @@ punts <- fourth |> filter(decision == "punt", !is.na(kick_distance)) |>
          opp_yl = pmin(pmax(opp_yl, 1), 99))
 punt_model <- lm(opp_yl ~ poly(yardline_100, 3), data = punts)
 
+# ---- Where the ball ends up after going for it ------------------------------------
+# Real plays that show how far conversions go and where failures leave the opponent.
+# next_* is the next scrimmage play in the same half.
+go_results <- pbp |>
+  filter(season >= 2016, !is.na(posteam), !is.na(yardline_100), !is.na(down)) |>
+  group_by(game_id, game_half) |>
+  mutate(next_team = lead(posteam), next_yl = lead(yardline_100)) |> ungroup() |>
+  filter(down %in% 3:4, qtr <= 4, play_type %in% c("pass", "run"),
+         !(passer_player_id %in% kick_ids | rusher_player_id %in% kick_ids))
+# Conversions: yards gained past the sticks. Goal-to-go is left out because converting
+# there is always a touchdown.
+conv_results <- go_results |>
+  filter(if_else(down == 4, fourth_down_converted, third_down_converted) == 1,
+         ydstogo < yardline_100) |>
+  transmute(game_id, down, ydstogo, yardline_100,
+            extra = pmax(yards_gained - ydstogo, 0),
+            td = touchdown == 1 & td_team %in% posteam)
+# Failures: how far the opponent's starting spot is from the original line of scrimmage
+# (positive = worse for the opponent). Fourth downs only: on third down, teams accept
+# short gains and avoid interceptions because they can still kick.
+fail_results <- go_results |> filter(down == 4, fourth_down_converted == 0) |>
+  mutate(turnover = interception == 1 | fumble_lost == 1,
+         def_td = touchdown == 1 & td_team %in% defteam,
+         spot = if_else(next_team == defteam, next_yl, NA_real_),
+         shift = coalesce(spot - (100 - yardline_100), if_else(turnover, NA_real_, yards_gained)),
+         shift = if_else(def_td, 0, shift)) |>
+  filter(!is.na(shift)) |>
+  select(game_id, ydstogo, yardline_100, turnover, def_td, shift)
+
 # ---- Win probability after each outcome ------------------------------------------
 # None of these depend on the conversion or field goal models, so they are computed
 # once here and reused in every bootstrap refit.
@@ -114,6 +145,21 @@ fourth_wp$wp_fg_make <- next_wp(fourth_wp, FALSE, 75, points = 3)
 fourth_wp$wp_fg_miss <- next_wp(fourth_wp, FALSE,
   100 - pmax(fourth_wp$yardline_100 + fg_offset - 10, 20))
 wp_punt_raw <- next_wp(fourth_wp, FALSE, predict(punt_model, fourth_wp))
+# Win probability with the ball at every yard line, for either team (plays x 99 yards).
+# 02_bootstrap.R averages over these using the real results above.
+n_cores <- max(1, min(4, detectCores() - 2, na.rm = TRUE))
+wp_at <- function(offense_keeps) {
+  g <- mclapply(1:99, \(yl) next_wp(fourth_wp, offense_keeps, rep(yl, nrow(fourth_wp))),
+                mc.cores = n_cores)
+  g <- do.call(cbind, g)
+  stopifnot(is.numeric(g), dim(g) == c(nrow(fourth_wp), 99), !anyNA(g))
+  g
+}
+wp_keep <- wp_at(TRUE)    # offense has 1st down, this far from the end zone
+wp_opp  <- wp_at(FALSE)   # opponent has 1st down, this far from the end zone
+wp_td     <- next_wp(fourth_wp, FALSE, 75, points = 7)
+wp_def_td <- next_wp(fourth_wp, TRUE, 75, points = -7)
+
 fourth_wp <- fourth_wp |> mutate(
   wp_punt = if_else(yardline_100 >= 30, wp_punt_raw, NA_real_),
   fg_dist = if_else(yardline_100 + fg_offset <= 65, yardline_100 + fg_offset, NA_real_),
@@ -125,8 +171,10 @@ fourth_wp <- fourth_wp |> mutate(
 
 dir.create("data", showWarnings = FALSE)
 saveRDS(list(fourth_wp = fourth_wp, go_plays = go_plays, third_plays = third_plays,
-             fg_attempts = fg_attempts, all_games = unique(fourth$game_id)),
-        "data/prepared.rds")
+             fg_attempts = fg_attempts, conv_results = conv_results,
+             fail_results = fail_results, wp_keep = wp_keep, wp_opp = wp_opp,
+             wp_td = wp_td, wp_def_td = wp_def_td, all_games = unique(fourth$game_id)),
+        "data/prepared.rds", compress = FALSE)
 
 # ---- Check: refit the paper's model (80% training games) and compare -------------
 set.seed(2026)
