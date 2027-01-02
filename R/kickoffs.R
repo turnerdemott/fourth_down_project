@@ -46,11 +46,13 @@ kickoff_shares <- function(kickoffs, games, w) {
 }
 
 # Win probability for plays i after a score and the kickoff that follows
-# (plays x refits). score: "fg_make", "td", or "def_td".
+# (plays x refits). score: "fg_make", or a touchdown and its points, such as "td7" for
+# the offense and "def_td7" against it.
 after_kickoff <- function(i, score, d, shares) {
   f <- d$fourth_wp[i, ]
-  kicker_margin <- switch(score, fg_make = f$score_differential + 3,
-                          td = f$score_differential + 7, def_td = 7 - f$score_differential)
+  points <- if (score == "fg_make") 3 else as.numeric(sub("\\D+", "", score))
+  kicker_margin <- if (startsWith(score, "def")) points - f$score_differential
+                   else f$score_differential + points
   situation <- onside_situation(kicker_margin, f$qtr, f$half_seconds_remaining)
   out <- matrix(0, length(i), ncol(shares$rate))
   for (rows in split(seq_along(i), paste(f$season, situation))) {

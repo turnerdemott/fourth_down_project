@@ -60,10 +60,12 @@ grid_rows <- function(grid, i) {
 # Average win probability after converting and after failing, for plays i that share
 # the same yards to go and yard line. Returns plays x refits matrices.
 # times: time_shares() for each clock situation, or NULL to take no time off the clock.
-# kicks: kickoff_shares(), or NULL to start every drive after a score at the 25.
+# kicks: kickoff_shares(), or NULL to start every drive after a score at the 25. Its
+# tries element is try_shares(); without it, every touchdown is worth 7.
 after_score_wp <- function(i, score, d, kicks, n_refits) {
   if (is.null(kicks)) matrix(d$at_25[[score]][i], length(i), n_refits)
-  else after_kickoff(i, score, d, kicks)
+  else if (is.null(kicks$tries)) after_kickoff(i, paste0(score, 7), d, kicks)
+  else after_touchdown(i, score, d, kicks)
 }
 realistic_wp <- function(i, d, conv, w, times, kicks) {
   ytg <- d$fourth_wp$ydstogo[i[1]]; yl <- d$fourth_wp$yardline_100[i[1]]

@@ -18,7 +18,9 @@ pbp <- load_pbp_cached(2015:2025, cols = c(
   "play_type", "epa", "wp", "yards_gained", "touchdown", "td_team", "safety",
   "interception", "fumble_lost", "third_down_converted", "fourth_down_converted",
   "passer_player_id", "rusher_player_id", "kick_distance", "return_yards", "touchback",
-  "field_goal_result", "kickoff_attempt"))
+  "field_goal_result", "kickoff_attempt", "extra_point_attempt", "two_point_attempt",
+  "extra_point_result", "two_point_conv_result", "defensive_two_point_conv",
+  "defensive_extra_point_conv"))
 fix_team <- function(x) {
   case_when(x == "OAK" ~ "LV", x == "SD" ~ "LAC", x == "STL" ~ "LA", .default = x)
 }
@@ -143,6 +145,17 @@ punt_results <- with_next |>
   filter(!is.na(spot)) |>
   select(game_id, yardline_100, result, spot)
 
+# ---- Tries after touchdowns -----------------------------------------------------
+# margin: the scoring team's lead after the touchdown and before the try
+tries <- pbp |>
+  filter(season >= 2016, qtr <= 4, extra_point_attempt %in% 1 | two_point_attempt %in% 1) |>
+  transmute(game_id, qtr, secs = game_seconds_remaining, margin = score_differential,
+            two = two_point_attempt %in% 1,
+            points = case_when(
+              defensive_two_point_conv %in% 1 | defensive_extra_point_conv %in% 1 ~ -2,
+              two & two_point_conv_result %in% "success" ~ 2,
+              !two & extra_point_result %in% "good" ~ 1, .default = 0))
+
 # ---- Kickoffs ------------------------------------------------------------------
 # posteam is the receiving team. Free kicks after a safety are left out, and so are
 # kickoffs that ended the half.
@@ -263,8 +276,14 @@ after_score <- function(points, result, offense_kicks) {
   g
 }
 n_cores <- max(1, min(6, detectCores() - 2, na.rm = TRUE))
-kick_grid <- list(fg_make = after_score(3, "fg_make", TRUE), td = after_score(7, "td", TRUE),
-                  def_td = after_score(-7, "def_td", FALSE))
+kick_grid <- list(fg_make = after_score(3, "fg_make", TRUE))
+for (p in 6:8) {   # touchdown plus a try worth 0, 1, or 2 (R/touchdowns.R)
+  kick_grid[[paste0("td", p)]]     <- after_score(p, "td", TRUE)
+  kick_grid[[paste0("def_td", p)]] <- after_score(-p, "def_td", FALSE)
+}
+# The defense returning the try for 2 is rare, so the next drive starts at the average spot
+returned_try <- list(td = after(FALSE, fourth_wp$start_yl, 4, "td"),
+                     def_td = after(TRUE, fourth_wp$start_yl, -4, "def_td"))
 # Safety: the opponent gets 2 points and the ball after a free kick, near its own 40
 wp_safety <- after(FALSE, 60, -2, "safety")
 fourth_wp$wp_fg_miss_clock <- after(FALSE,
@@ -319,7 +338,8 @@ saveRDS(list(fourth_wp = fourth_wp, go_plays = go_plays, third_plays = third_pla
              fail_results = fail_results, punt_results = punt_results,
              wp_safety = wp_safety, grids = grids, clock_plays = clock_plays,
              clock_results = clock_results,
-             kickoffs = kickoffs, kick_grid = kick_grid, at_25 = at_25, no_clock = no_clock, all_games = unique(fourth$game_id)),
+             kickoffs = kickoffs, kick_grid = kick_grid,
+             tries = tries, returned_try = returned_try, at_25 = at_25, no_clock = no_clock, all_games = unique(fourth$game_id)),
         "data/prepared.rds", compress = FALSE)
 
 # ---- Check: refit the paper's model (80% training games) and compare -------------

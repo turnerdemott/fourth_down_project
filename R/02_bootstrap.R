@@ -1,14 +1,16 @@
 # Puts a range on every fourth-down recommendation by bootstrapping whole games.
 # Each refit re-estimates the conversion model, the field goal model, and where the
 # ball ends up after going for it or punting, and how long the clock runs after a
-# conversion, and where drives start after kickoffs.
+# conversion, where drives start after kickoffs, and the points from the try after a
+# touchdown.
 #
 # Three versions run on the same draws:
 #   main     spline for yards to go, realistic results (R/outcomes.R), clock (R/clock.R),
-#            real kickoffs (R/kickoffs.R)
+#            real kickoffs (R/kickoffs.R), real tries after touchdowns (R/touchdowns.R)
 #   _exact   same conversion model, but a conversion gains exactly the yards needed,
 #            a failure leaves the ball in place, punts land at the average spot, no
-#            time comes off the clock, and drives after a score start at the 25
+#            time comes off the clock, drives after a score start at the 25, and
+#            every touchdown is worth 7
 #   _linear  the original paper: straight line for yards to go, same assumptions as _exact
 #
 # Run from the project root, after 01_prepare_data.R: Rscript R/02_bootstrap.R
@@ -19,6 +21,7 @@ suppressPackageStartupMessages({ library(dplyr); library(ranger); library(parall
                               library(splines) })
 source("R/clock.R")
 source("R/kickoffs.R")
+source("R/touchdowns.R")
 source("R/outcomes.R")
 
 # ---- Settings -----------------------------------------------------------------
@@ -84,7 +87,9 @@ times_for <- function(w) sapply(situations, time_shares, d$clock_plays, d$all_ga
 times <- times_for(weights)
 stopifnot(!sapply(times, anyNA))
 kicks <- kickoff_shares(d$kickoffs, d$all_games, weights)
-stopifnot(!sapply(unlist(list(kicks$regular, kicks$onside, list(kicks$rate)), FALSE), anyNA))
+kicks$tries <- try_shares(d$tries, d$all_games, weights)
+stopifnot(!sapply(unlist(list(kicks$regular, kicks$onside, kicks$tries$shares,
+                               list(kicks$rate)), FALSE), anyNA))
 
 # Win probability after punting, a made field goal, and a miss. Each can be one value
 # per play or a matrix shaped like p_fg.
@@ -163,7 +168,8 @@ plays <- plays |> mutate(
 
 # ---- How much does each choice about realistic results matter? ------------------------
 one <- matrix(1, n_games, 1); times_one <- times_for(one)
-kicks_one <- kickoff_shares(d$kickoffs, d$all_games, one)
+kicks_td7 <- kickoff_shares(d$kickoffs, d$all_games, one)
+kicks_one <- c(kicks_td7, list(tries = try_shares(d$tries, d$all_games, one)))
 realistic_point <- function(use, times, kicks) {
   conv <- pick_conversions(d$conv_results, use)
   r <- mclapply(spots, \(i) { w <- realistic_wp(i, d, conv, one, times, kicks)
@@ -181,15 +187,17 @@ gap_point <- function(use, times = times_one, kicks = kicks_one) {
   miss <- if (is.null(times)) plays$wp_fg_miss else plays$wp_fg_miss_clock
   go_value(p, r$convert, r$fail) - best_kick(plays$p_fg, r$punt, make, miss)
 }
+plays$gap_td_7     <- gap_point("main", kicks = kicks_td7)
 plays$gap_kick_25  <- gap_point("main", kicks = NULL)
 plays$gap_no_clock <- gap_point("main", NULL, NULL)
 sensitivity <- list(
   "Main"                            = plays$gap,
-  "Kickoffs to the 25"              = plays$gap_kick_25,
-  "Kickoffs to the 25, no clock"    = plays$gap_no_clock,
+  "Touchdowns worth 7"              = plays$gap_td_7,
+  "Touchdowns 7, kickoffs to 25"    = plays$gap_kick_25,
+  "Also no clock"                   = plays$gap_no_clock,
   "Conversions from 4th downs only" = gap_point("fourth"),
   "Conversions from 3rd downs only" = gap_point("third"),
-  "Exact yards, 25, no clock"       = plays$gap_exact)
+  "Also exact yards"                = plays$gap_exact)
 
 # ---- Save ------------------------------------------------------------------------
 dir.create("output", showWarnings = FALSE)
@@ -236,9 +244,16 @@ show("Seconds after a conversion, by situation", data.frame(
   situation = situations, fourths = count_down(4), thirds_added = count_down(3),
   avg_secs = round(timing(d$clock_plays), 1)))
 show("Effect of real kickoffs, by season", plays |> group_by(season) |> summarise(
-  says_go_25 = pct(gap_kick_25 > 0), says_go = pct(gap > 0), teams_went = pct(actual == "go"),
-  avg_change_in_gap = round(100 * mean(gap - gap_kick_25), 3)))
+  says_go_25 = pct(gap_kick_25 > 0), says_go = pct(gap_td_7 > 0), teams_went = pct(actual == "go"),
+  avg_change_in_gap = round(100 * mean(gap_td_7 - gap_kick_25), 3)))
 show("Effect of the clock, by situation", plays |> group_by(situation) |> summarise(
   plays = n(), says_go_no_clock = pct(gap_no_clock > 0), says_go = pct(gap_kick_25 > 0),
   teams_went = pct(actual == "go"), toss_up = pct(label == "toss-up"),
   avg_change_in_gap = round(100 * mean(gap_kick_25 - gap_no_clock), 2)))
+show("Effect of real tries after touchdowns, 4th quarter, by score", plays |> filter(qtr == 4) |>
+  mutate(down_by = case_when(score_differential == -8 ~ "8", score_differential == -7 ~ "7",
+                             score_differential == -5 ~ "5", score_differential < 0 ~ "other",
+                             .default = "tied or ahead")) |>
+  group_by(down_by, last_5 = game_seconds_remaining <= 300) |> summarise(
+    plays = n(), says_go_td_7 = pct(gap_td_7 > 0), says_go = pct(gap > 0),
+    avg_change_in_gap = round(100 * mean(gap - gap_td_7), 2), .groups = "drop"))
