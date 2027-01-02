@@ -7,6 +7,7 @@ suppressPackageStartupMessages({ library(nflreadr); library(dplyr)
                               library(parallel) })
 source("R/load_pbp.R")
 source("R/clock.R")
+source("R/kickoffs.R")
 
 # ---- Load -------------------------------------------------------------------
 pbp <- load_pbp_cached(2015:2025, cols = c(
@@ -17,7 +18,7 @@ pbp <- load_pbp_cached(2015:2025, cols = c(
   "play_type", "epa", "wp", "yards_gained", "touchdown", "td_team", "safety",
   "interception", "fumble_lost", "third_down_converted", "fourth_down_converted",
   "passer_player_id", "rusher_player_id", "kick_distance", "return_yards", "touchback",
-  "field_goal_result"))
+  "field_goal_result", "kickoff_attempt"))
 fix_team <- function(x) {
   case_when(x == "OAK" ~ "LV", x == "SD" ~ "LAC", x == "STL" ~ "LA", .default = x)
 }
@@ -142,6 +143,27 @@ punt_results <- with_next |>
   filter(!is.na(spot)) |>
   select(game_id, yardline_100, result, spot)
 
+# ---- Kickoffs ------------------------------------------------------------------
+# posteam is the receiving team. Free kicks after a safety are left out, and so are
+# kickoffs that ended the half.
+kickoffs <- pbp |>
+  filter(season >= 2016, qtr <= 4, !is.na(posteam),
+         (play_type == "kickoff" & kickoff_attempt == 1) | (!is.na(down) & !is.na(yardline_100))) |>
+  group_by(game_id, game_half) |>
+  mutate(next_team = lead(posteam), spot = lead(yardline_100), after_safety = lag(safety) %in% 1) |>
+  ungroup() |> filter(play_type == "kickoff", !after_safety) |>
+  mutate(onside = grepl("onside", desc, ignore.case = TRUE),
+         situation = onside_situation(-score_differential, qtr, half_seconds_remaining),
+         result = case_when(touchdown %in% 1 & td_team == posteam ~ "return_td",
+                            touchdown %in% 1 ~ "kick_td",
+                            next_team == posteam ~ "receive", next_team != posteam ~ "keep")) |>
+  filter(!is.na(result)) |>
+  select(game_id, season, situation, onside, result, spot)
+# Average start after a regular kickoff, by rule period
+start_yl <- with(filter(kickoffs, !onside, result == "receive"),
+                 tapply(spot, kick_period(season), mean))
+cat("Average kickoff start, yards from own goal:\n"); print(round(100 - start_yl, 1))
+
 # ---- Time until the next scrimmage play ------------------------------------------
 # After a conversion that keeps the drive going (R/clock.R)
 clock_results <- go_results |>
@@ -169,7 +191,7 @@ cat("Average seconds until the next play:\n"); print(round(avg_time, 1))
 # once here and reused in every bootstrap refit.
 # elapsed: seconds until the next play. If that ends the game, the result is a win, a
 # loss, or a coin flip when tied (overtime is not modeled). If it ends the first half,
-# the second half starts at the 25 with 3 timeouts each.
+# the second half starts at the average kickoff spot for that season (start_yl).
 next_wp <- function(df, offense_keeps, yl, points = 0, elapsed = 0) {
   if (elapsed > 0) {
     margin <- df$score_differential + points
@@ -185,7 +207,7 @@ next_wp <- function(df, offense_keeps, yl, points = 0, elapsed = 0) {
       if (any(i)) wp[i] <- next_wp(
         mutate(df[i, ], qtr = 3, receive_2h_ko = 0, half_seconds_remaining = 1800,
                game_seconds_remaining = 1800, posteam_timeouts_remaining = 3,
-               defteam_timeouts_remaining = 3), gets_ball, 75, points)
+               defteam_timeouts_remaining = 3), gets_ball, df$start_yl[i], points)
     }
     return(wp)
   }
@@ -207,7 +229,8 @@ next_wp <- function(df, offense_keeps, yl, points = 0, elapsed = 0) {
   if (offense_keeps) wp else 1 - wp
 }
 
-fourth_wp <- fourth |> filter(qtr <= 4)
+fourth_wp <- fourth |> filter(qtr <= 4) |>
+  mutate(start_yl = unname(start_yl[kick_period(season)]))
 td <- fourth_wp$ydstogo >= fourth_wp$yardline_100
 fourth_wp$wp_convert <- ifelse(td, next_wp(fourth_wp, FALSE, 75, points = 7),
   next_wp(fourth_wp, TRUE, fourth_wp$yardline_100 - fourth_wp$ydstogo))
@@ -223,18 +246,33 @@ no_clock <- list(td = next_wp(fourth_wp, FALSE, 75, points = 7),
 # The same outcomes with time off the clock
 after <- function(offense_keeps, yl, points, result)
   next_wp(fourth_wp, offense_keeps, yl, points, elapsed = avg_time[[result]])
-wp_td     <- after(FALSE, 75, 7, "td")
-wp_def_td <- after(TRUE, 75, -7, "def_td")
+# Scores followed by a kickoff to the 25, for comparison
+at_25 <- list(td = after(FALSE, 75, 7, "td"), def_td = after(TRUE, 75, -7, "def_td"),
+              fg_make = after(FALSE, 75, 3, "fg_make"))
+# Scores followed by each kickoff result, in the order of kick_states() (R/kickoffs.R).
+# After a return touchdown or a kicking-team touchdown, the next kickoff is average.
+after_score <- function(points, result, offense_kicks) {
+  other <- if (offense_kicks) -7 else 7    # return touchdown, from the offense's side
+  cols <- c(lapply(kick_spots, \(yl) c(!offense_kicks, yl, points)),
+            lapply(kick_spots, \(yl) c(offense_kicks, yl, points)),
+            list(c(offense_kicks, NA, points + other), c(!offense_kicks, NA, points - other)))
+  g <- mclapply(cols, \(k) after(k[1] == 1, if (is.na(k[2])) fourth_wp$start_yl else k[2],
+                                 k[3], result), mc.cores = n_cores)
+  g <- do.call(cbind, g)
+  stopifnot(is.numeric(g), dim(g) == c(nrow(fourth_wp), length(cols)), !anyNA(g))
+  g
+}
+n_cores <- max(1, min(6, detectCores() - 2, na.rm = TRUE))
+kick_grid <- list(fg_make = after_score(3, "fg_make", TRUE), td = after_score(7, "td", TRUE),
+                  def_td = after_score(-7, "def_td", FALSE))
 # Safety: the opponent gets 2 points and the ball after a free kick, near its own 40
 wp_safety <- after(FALSE, 60, -2, "safety")
-fourth_wp$wp_fg_make_clock <- after(FALSE, 75, 3, "fg_make")
 fourth_wp$wp_fg_miss_clock <- after(FALSE,
   100 - pmax(fourth_wp$yardline_100 + fg_offset - 10, 20), 0, "fg_miss")
 
 # Win probability with a 1st down at every yard line, for either team (plays x 99 yards).
 # 02_bootstrap.R averages over these using the real results above. Each grid covers only
 # the plays that need it: at[i] is the grid row for play i, or 0 if it is not covered.
-n_cores <- max(1, min(6, detectCores() - 2, na.rm = TRUE))
 wp_grid <- function(offense_keeps, elapsed = 0, needed = rep(TRUE, nrow(fourth_wp))) {
   df <- fourth_wp[needed, ]
   g <- mclapply(1:99, \(yl) next_wp(df, offense_keeps, rep(yl, nrow(df)), elapsed = elapsed),
@@ -273,7 +311,7 @@ fourth_wp <- fourth_wp |> mutate(
          game_seconds_remaining, score_differential, ydstogo, yardline_100,
          off_str, def_str, trailing_late, decision, actual, wp,
          wp_convert, wp_fail, wp_fg_make, wp_fg_miss, wp_punt, fg_dist,
-         wp_fg_make_clock, wp_fg_miss_clock, situation, half_seconds_remaining)
+         wp_fg_miss_clock, situation, half_seconds_remaining)
 
 dir.create("data", showWarnings = FALSE)
 saveRDS(list(fourth_wp = fourth_wp, go_plays = go_plays, third_plays = third_plays,
@@ -281,7 +319,7 @@ saveRDS(list(fourth_wp = fourth_wp, go_plays = go_plays, third_plays = third_pla
              fail_results = fail_results, punt_results = punt_results,
              wp_safety = wp_safety, grids = grids, clock_plays = clock_plays,
              clock_results = clock_results,
-             wp_td = wp_td, wp_def_td = wp_def_td, no_clock = no_clock, all_games = unique(fourth$game_id)),
+             kickoffs = kickoffs, kick_grid = kick_grid, at_25 = at_25, no_clock = no_clock, all_games = unique(fourth$game_id)),
         "data/prepared.rds", compress = FALSE)
 
 # ---- Check: refit the paper's model (80% training games) and compare -------------
